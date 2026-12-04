@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 import server
 
 
@@ -19,7 +21,7 @@ class TestLoadAiConfig:
         assert config["google_vision"]["api_key"] == ""
 
     def test_old_file_missing_new_keys(self, tmp_data_dir):
-        old = {"auto_analyze": True, "claude": {"api_key": "sk-test", "model": "claude-sonnet-4-6"}}
+        old = {"auto_analyze": True, "claude": {"api_key": "sk-test", "model": "claude-sonnet-5"}}
         (tmp_data_dir / "ai_config.json").write_text(json.dumps(old))
         config = server._load_ai_config()
         assert config["auto_analyze"] is True
@@ -36,7 +38,7 @@ class TestLoadAiConfig:
         (tmp_data_dir / "ai_config.json").write_text(json.dumps(partial))
         config = server._load_ai_config()
         assert config["claude"]["api_key"] == "sk-test"
-        assert config["claude"]["model"] == "claude-sonnet-4-6"
+        assert config["claude"]["model"] == "claude-sonnet-5"
 
     def test_complete_file_unchanged(self, tmp_data_dir):
         full = {
@@ -44,7 +46,7 @@ class TestLoadAiConfig:
             "auto_analyze": True,
             "opus_fallback": True,
             "use_google_vision": False,
-            "claude": {"api_key": "sk-c", "model": "claude-opus-4-8"},
+            "claude": {"api_key": "sk-c", "model": "claude-opus-5"},
             "openai": {"api_key": "sk-o", "model": "gpt-4o"},
             "google_vision": {"api_key": "AIza-gv"},
         }
@@ -54,6 +56,21 @@ class TestLoadAiConfig:
         assert config["openai"]["api_key"] == "sk-o"
         assert config["use_google_vision"] is False
 
+    @pytest.mark.parametrize("old,new", [
+        ("claude-sonnet-4-20250514", "claude-sonnet-5"),
+        ("claude-opus-4-20250514", "claude-opus-5"),
+    ])
+    def test_retired_claude_model_is_replaced(self, tmp_data_dir, old, new):
+        """Configs saved by older Docent versions name retired models."""
+        saved = {"claude": {"api_key": "sk-test", "model": old}}
+        (tmp_data_dir / "ai_config.json").write_text(json.dumps(saved))
+        assert server._load_ai_config()["claude"]["model"] == new
+
+    def test_current_claude_model_is_kept(self, tmp_data_dir):
+        saved = {"claude": {"api_key": "sk-test", "model": "claude-sonnet-4-6"}}
+        (tmp_data_dir / "ai_config.json").write_text(json.dumps(saved))
+        assert server._load_ai_config()["claude"]["model"] == "claude-sonnet-4-6"
+
 
 # ---------------------------------------------------------------------------
 # _record_api_usage
@@ -61,7 +78,7 @@ class TestLoadAiConfig:
 
 class TestRecordApiUsage:
     def test_creates_file_on_first_call(self, tmp_data_dir):
-        server._record_api_usage("claude-sonnet-4-6", 100, 50)
+        server._record_api_usage("claude-sonnet-5", 100, 50)
         data = json.loads((tmp_data_dir / "api_usage.json").read_text())
         month_data = list(data["monthly"].values())[0]
         assert month_data["input_tokens"] == 100
@@ -78,11 +95,11 @@ class TestRecordApiUsage:
         assert month_data["calls"] == 2
 
     def test_multiple_models(self, tmp_data_dir):
-        server._record_api_usage("claude-sonnet-4-6", 100, 50)
+        server._record_api_usage("claude-sonnet-5", 100, 50)
         server._record_api_usage("gpt-4.1", 200, 80)
         data = json.loads((tmp_data_dir / "api_usage.json").read_text())
         by_model = list(data["monthly"].values())[0]["by_model"]
-        assert "claude-sonnet-4-6" in by_model
+        assert "claude-sonnet-5" in by_model
         assert "gpt-4.1" in by_model
         assert by_model["gpt-4.1"]["input_tokens"] == 200
 
@@ -133,7 +150,7 @@ class TestCostCalculation:
                     "output_tokens": 1_000_000,
                     "calls": 10,
                     "by_model": {
-                        "claude-sonnet-4-6": {
+                        "claude-sonnet-5": {
                             "input_tokens": 1_000_000,
                             "output_tokens": 1_000_000,
                             "calls": 10,
@@ -151,7 +168,7 @@ class TestCostCalculation:
             if pricing:
                 cost += stats["input_tokens"] / 1_000_000 * pricing["input_per_mtok"]
                 cost += stats["output_tokens"] / 1_000_000 * pricing["output_per_mtok"]
-        assert cost == 18.0  # 1M * $3 input + 1M * $15 output
+        assert cost == 12.0  # 1M * $2 input + 1M * $10 output
 
 
 # ---------------------------------------------------------------------------

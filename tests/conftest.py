@@ -21,6 +21,7 @@ def tmp_data_dir(tmp_path, monkeypatch):
 
     monkeypatch.setattr(server, "CACHE_DIR", cache_dir)
     monkeypatch.setattr(server, "THUMB_DIR", thumb_dir)
+    monkeypatch.setattr(server, "_thumb_list_unsupported", False)
     monkeypatch.setattr(server, "ORIGINALS_DIR", originals_dir)
     monkeypatch.setattr(server, "COLLECTIONS_FILE", tmp_path / "collections.json")
     monkeypatch.setattr(server, "ARTWORK_META_FILE", tmp_path / "artwork_meta.json")
@@ -89,7 +90,7 @@ def seed_ai_config(tmp_data_dir):
             "auto_analyze": False,
             "opus_fallback": False,
             "use_google_vision": True,
-            "claude": {"api_key": "sk-ant-test-key-1234ZgAA", "model": "claude-sonnet-4-20250514"},
+            "claude": {"api_key": "sk-ant-test-key-1234ZgAA", "model": "claude-sonnet-5"},
             "openai": {"api_key": "", "model": "gpt-4.1"},
             "google_vision": {"api_key": ""},
         }

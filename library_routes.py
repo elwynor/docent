@@ -16,7 +16,7 @@ from pathlib import Path
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import Response
 from PIL import Image, ImageOps
-from samsungtvws.exceptions import ConnectionFailure
+from samsungtvws.exceptions import ConnectionFailure, ResponseError
 
 import folder_dialog
 import library
@@ -145,13 +145,23 @@ def _my_photos(art) -> dict[str, dict]:
 
 
 def _thumbnails_for(art, content_ids: list[str]) -> dict[str, bytes]:
-    try:
-        result = art.get_thumbnail_list(content_ids)
-    except ConnectionFailure as e:
-        if "socket closed" not in str(e):
-            raise
-        return {}
-    return {name.rsplit(".", 1)[0]: bytes(data) for name, data in result.items()}
+    if not srv._thumb_list_unsupported:
+        try:
+            result = art.get_thumbnail_list(content_ids)
+        except ConnectionFailure as e:
+            if "socket closed" not in str(e):
+                raise
+            return {}
+        except ResponseError:
+            pass  # older Frames reject the list request; fetch one at a time
+        else:
+            return {name.rsplit(".", 1)[0]: bytes(data) for name, data in result.items()}
+    found = {}
+    for cid in content_ids:
+        data = srv._fetch_thumbnail(art, cid)
+        if data:
+            found[cid] = bytes(data)
+    return found
 
 
 async def _link_tv() -> tuple[dict, dict, dict, dict, dict]:
@@ -185,7 +195,11 @@ async def _link_tv() -> tuple[dict, dict, dict, dict, dict]:
                 unrecorded.append(cid)
 
         if unrecorded:
-            thumbs = await srv._tv_op(lambda art: _thumbnails_for(art, unrecorded), timeout=90)
+            # Older Frames fetch one at a time, so allow more time for big sets.
+            thumbs = await srv._tv_op(
+                lambda art: _thumbnails_for(art, unrecorded),
+                timeout=max(90, 3 * len(unrecorded)),
+            )
             matched = await asyncio.to_thread(
                 library.match,
                 {c: library.signature(data) for c, data in thumbs.items() if c in on_tv},

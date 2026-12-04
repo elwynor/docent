@@ -6,13 +6,16 @@ import io
 import json
 import logging
 import os
+import queue
 import random
 import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +24,7 @@ import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.staticfiles import StaticFiles
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 from samsungtvws import SamsungTVWS
 from samsungtvws.exceptions import ConnectionFailure, ResponseError
 
@@ -45,6 +48,11 @@ TV_MAC = os.environ.get("DOCENT_TV_MAC", "")
 # sleep/wake), so a single attempt is unreliable — we wake + retry.
 TV_CONNECT_ATTEMPTS = int(os.environ.get("DOCENT_TV_ATTEMPTS", "3"))
 TV_RETRY_DELAY = float(os.environ.get("DOCENT_TV_RETRY_DELAY", "2"))
+# How long to give the TV worker to unwind after its socket is shut down
+# before writing the thread off as unrecoverable. A read that's been
+# interrupted raises almost immediately, so this only ever elapses when the
+# thread is parked somewhere the interrupt can't reach.
+TV_RECOVER_GRACE = 2.0
 
 DATA_DIR = Path(os.environ.get("DOCENT_DATA_DIR", "") or Path(__file__).parent)
 TOKEN_FILE = DATA_DIR / ".tv-token"
@@ -168,6 +176,117 @@ def _close_tv_connection():
     _tv_art = None
 
 
+def _interrupt_tv_socket() -> bool:
+    """Force a TV read parked in ``recv`` to raise, from another thread.
+
+    Python can't interrupt a blocked thread, but shutting its socket down
+    makes the pending read fail at once. ``shutdown`` rather than the
+    library's ``close``: close first attempts a graceful close handshake —
+    more blocking I/O, on whichever thread calls it — and then joins the
+    library's listener thread with no timeout.
+
+    Only reaches the main websocket. A transfer parked on a D2D socket
+    (thumbnail fetch, upload) is out of reach; ``_recover_tv_connection``
+    covers that case by replacing the worker instead.
+    """
+    sock = getattr(getattr(_tv_art, "connection", None), "sock", None)
+    if sock is None:
+        return False
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        return False
+    log.debug("Shut down TV socket to unstick a parked read")
+    return True
+
+
+class _TvWorker:
+    """The single thread TV calls run on, owning the connection outright.
+
+    Deliberately not a thread pool. samsungtvws bounds each individual socket
+    read but not the loops around them — a chatty or dribbling TV can park a
+    thread indefinitely, and ``asyncio.wait_for`` giving up only abandons the
+    await, never the thread. One worker caps that at a single parked thread
+    rather than one per call, and keeps the connection on the only thread
+    that touches it. Daemon, so a parked worker can't hold up interpreter
+    exit the way a ThreadPoolExecutor's non-daemon threads would.
+    """
+
+    def __init__(self) -> None:
+        self.jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self.idle = threading.Event()
+        self.idle.set()
+        threading.Thread(target=self._run, name="tv-worker", daemon=True).start()
+
+    def _run(self) -> None:
+        while True:
+            job, fut = self.jobs.get()
+            self.idle.clear()
+            try:
+                if fut.set_running_or_notify_cancel():
+                    try:
+                        fut.set_result(job())
+                    except BaseException as e:
+                        # BaseException, not Exception: anything that escapes
+                        # belongs to the caller awaiting this future, and
+                        # letting it kill the loop would strand every later job.
+                        fut.set_exception(e)
+            finally:
+                self.idle.set()
+
+    def submit(self, job) -> Future:
+        fut: Future = Future()
+        self.jobs.put((job, fut))
+        return fut
+
+
+# Started on first use and replaced only by _recover_tv_connection, both of
+# which happen on the event loop thread, so no locking is needed around it.
+_tv_worker: _TvWorker | None = None
+
+
+def _submit_tv_job(job) -> Future:
+    global _tv_worker
+    if _tv_worker is None:
+        _tv_worker = _TvWorker()
+    return _tv_worker.submit(job)
+
+
+async def _recover_tv_connection() -> None:
+    """Drop the TV connection after a failed op, without blocking the loop.
+
+    A worker that has merely finished a failing job is quiescent, so the
+    ordinary close applies. One that is still running is parked in a read:
+    shut its socket down and give it a moment to unwind. If it never does it
+    is parked somewhere the interrupt couldn't reach, and gets written off —
+    a fresh worker takes over so TV calls don't queue behind a thread that
+    may never return. The abandoned thread runs on against a socket that has
+    already been shut down under it, and exits once its read finally fails.
+    """
+    global _tv_worker
+    worker = _tv_worker
+    if worker is None or worker.idle.is_set():
+        _close_tv_connection()
+        return
+
+    _interrupt_tv_socket()
+    deadline = time.monotonic() + TV_RECOVER_GRACE
+    while not worker.idle.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.05)
+
+    if worker.idle.is_set():
+        _close_tv_connection()
+        return
+
+    log.error(
+        "TV worker still parked %.0fs after its socket was shut down — "
+        "abandoning that thread and starting a fresh worker",
+        TV_RECOVER_GRACE,
+    )
+    _tv_worker = None
+    _close_tv_connection()
+
+
 def _wake_tv() -> None:
     """Send a Wake-on-LAN magic packet to the TV (no-op if no MAC configured).
 
@@ -197,16 +316,18 @@ def _wake_tv() -> None:
 async def _tv_op(fn, *, attempts: int = TV_CONNECT_ATTEMPTS, timeout: float | None = None):
     """Run a blocking TV operation off the event loop, reliably.
 
-    Reuses a persistent TV/art WebSocket connection, running ``fn(art)`` in a
-    worker thread. Access is serialized by ``_tv_lock`` so only one TV
-    conversation happens at a time (the Frame dislikes concurrent
-    connections), while the event loop stays free to serve other requests.
+    Reuses a persistent TV/art WebSocket connection, running ``fn(art)`` on
+    the ``_TvWorker`` thread that owns it. Access is serialized by
+    ``_tv_lock`` so only one TV conversation happens at a time (the Frame
+    dislikes concurrent connections), while the event loop stays free to
+    serve other requests.
 
     Each attempt is bounded by ``timeout`` (default ``TV_TIMEOUT + 8``) so a
     hung connection can never hold the lock forever — it raises and releases.
-    On failure the connection is closed (so the next attempt opens a fresh
-    one), a Wake-on-LAN packet is sent, and the lock is **released** during
-    the retry delay so other operations aren't starved.
+    On failure ``_recover_tv_connection`` drops the connection (so the next
+    attempt opens a fresh one) and unsticks or replaces a worker still parked
+    in a read, a Wake-on-LAN packet is sent, and the lock is **released**
+    during the retry delay so other operations aren't starved.
 
     A definitive ``ResponseError`` from the TV (e.g. the matte "-10"
     rejection) is not retried.
@@ -226,7 +347,9 @@ async def _tv_op(fn, *, attempts: int = TV_CONNECT_ATTEMPTS, timeout: float | No
     for attempt in range(attempts):
         async with _tv_lock:
             try:
-                result = await asyncio.wait_for(asyncio.to_thread(_job), timeout=timeout)
+                result = await asyncio.wait_for(
+                    asyncio.wrap_future(_submit_tv_job(_job)), timeout=timeout
+                )
                 global _tv_last_used
                 _tv_last_used = time.monotonic()
                 return result
@@ -234,7 +357,7 @@ async def _tv_op(fn, *, attempts: int = TV_CONNECT_ATTEMPTS, timeout: float | No
                 raise  # TV answered with a definitive error — retrying won't help
             except Exception as e:
                 last_exc = e
-                _close_tv_connection()
+                await _recover_tv_connection()
         # Lock released — other operations can proceed during retry delay
         if attempt + 1 < attempts:
             log.info(
@@ -259,21 +382,43 @@ def _get_cached_thumbnail(content_id: str) -> bytes | None:
     return None
 
 
+# Set once a TV rejects ``get_thumbnail_list`` so later single fetches go
+# straight to ``get_thumbnail`` instead of paying a failed round trip each.
+_thumb_list_unsupported = False
+
+
 def _fetch_thumbnail(art, content_id: str) -> bytearray | None:
     """Fetch one thumbnail from the TV.  Called inside ``_tv_op``.
 
-    Uses the list request even for a single ID: some Frames (e.g. 2025
-    models) never answer the single-item ``get_thumbnail`` request.  The TV
-    closes the data socket for items it has no thumbnail for, which is
+    Tries the list request first, even for a single ID: some Frames (e.g.
+    2025 models, art API 5.x) never answer the single-item ``get_thumbnail``
+    request.  Older Frames (e.g. art API 2.03) reject the list request
+    outright with error -1, so on a ``ResponseError`` it falls back to
+    ``get_thumbnail`` and uses only that from then on.
+
+    The TV closes the data socket for items it has no thumbnail for, which is
     returned as ``None`` so it isn't treated as a connection failure.
     """
+    global _thumb_list_unsupported
     try:
-        result = art.get_thumbnail_list([content_id])
+        if _thumb_list_unsupported:
+            return art.get_thumbnail(content_id)
+        try:
+            result = art.get_thumbnail_list([content_id])
+            return next(iter(result.values()), None)
+        except ResponseError:
+            data = art.get_thumbnail(content_id)
+            # Only remember the switch once the single request has actually
+            # worked, so a one-off list error on a 2025 Frame can't strand it
+            # on a request that model never answers.
+            if data:
+                log.info("TV rejected get_thumbnail_list; using get_thumbnail for single thumbnails")
+                _thumb_list_unsupported = True
+            return data
     except ConnectionFailure as e:
         if "socket closed" not in str(e):
             raise
         return None
-    return next(iter(result.values()), None)
 
 
 _CONTENT_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,128}$")
@@ -291,6 +436,7 @@ def _validate_content_ids(cids: list) -> list[str]:
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 MAX_NAME_LENGTH = 200
+_ALLOWED_META_KEYS = {"title"}
 
 
 def _validate_name(name: str, field: str = "name") -> str:
@@ -302,6 +448,33 @@ def _validate_name(name: str, field: str = "name") -> str:
     if _CONTROL_CHAR_RE.search(name):
         raise HTTPException(400, f"{field} contains invalid characters")
     return name
+
+
+# Decompression bombs are caught by Pillow's own MAX_IMAGE_PIXELS guard (default
+# ~179MP raises), which is left at its default: high-resolution museum scans
+# routinely exceed 100MP and must still upload.
+#
+# MPO is a JPEG carrying extra frames (camera/iPhone HDR and depth photos);
+# Pillow reports it as "MPO", not "JPEG", so it must be allowed explicitly.
+_ALLOWED_IMAGE_FORMATS = {"JPEG", "MPO", "PNG", "WEBP", "BMP"}
+
+
+class _UnsupportedImageError(ValueError):
+    pass
+
+
+def _open_validated_image(data: bytes) -> Image.Image:
+    """Open and validate an uploaded image, rejecting bomb-prone/unsupported formats."""
+    try:
+        img = Image.open(io.BytesIO(data))
+        img.load()
+    except Image.DecompressionBombError:
+        raise _UnsupportedImageError("Image dimensions too large")
+    except UnidentifiedImageError:
+        raise _UnsupportedImageError("Unrecognized image format")
+    if img.format not in _ALLOWED_IMAGE_FORMATS:
+        raise _UnsupportedImageError(f"Unsupported image format: {img.format}")
+    return img
 
 
 def _cached_content_ids() -> set[str]:
@@ -826,7 +999,10 @@ async def upload_art(
     if ext == "jpeg":
         ext = "jpg"
 
-    img = Image.open(io.BytesIO(data))
+    try:
+        img = _open_validated_image(data)
+    except _UnsupportedImageError as e:
+        raise HTTPException(400, str(e))
     w, h = img.size
 
     if ext not in ("jpg", "png"):
@@ -1215,6 +1391,8 @@ async def update_artwork_meta(content_id: str, body: dict):
         if content_id not in data["artwork"]:
             data["artwork"][content_id] = {}
         for key, value in body.items():
+            if key not in _ALLOWED_META_KEYS:
+                continue
             if key == "title":
                 if isinstance(value, str):
                     value = value.strip()
@@ -1228,8 +1406,27 @@ async def update_artwork_meta(content_id: str, body: dict):
 
 # --- AI config ---
 
+# Claude model IDs Anthropic has retired, mapped to their closest current
+# replacement. Older Docent versions (Settings dropdown and Docent.command)
+# saved some of these, and every API call with them now fails, so they are
+# rewritten on load. Keep entries here even after the UI stops offering them.
+_RETIRED_CLAUDE_MODELS = {
+    "claude-sonnet-4-20250514": "claude-sonnet-5",
+    "claude-sonnet-4-0": "claude-sonnet-5",
+    "claude-sonnet-4-5": "claude-sonnet-5",
+    "claude-sonnet-4-5-20250929": "claude-sonnet-5",
+    "claude-3-7-sonnet-20250219": "claude-sonnet-5",
+    "claude-3-5-sonnet-20241022": "claude-sonnet-5",
+    "claude-opus-4-20250514": "claude-opus-5",
+    "claude-opus-4-0": "claude-opus-5",
+    "claude-opus-4-1": "claude-opus-5",
+    "claude-opus-4-1-20250805": "claude-opus-5",
+    "claude-3-5-haiku-20241022": "claude-haiku-4-5-20251001",
+}
+
+
 def _load_ai_config() -> dict:
-    defaults = {"provider": "claude", "auto_analyze": False, "opus_fallback": False, "use_google_vision": True, "claude": {"api_key": "", "model": "claude-sonnet-4-6"}, "openai": {"api_key": "", "model": "gpt-4.1"}, "google_vision": {"api_key": ""}}
+    defaults = {"provider": "claude", "auto_analyze": False, "opus_fallback": False, "use_google_vision": True, "claude": {"api_key": "", "model": "claude-sonnet-5"}, "openai": {"api_key": "", "model": "gpt-4.1"}, "google_vision": {"api_key": ""}}
     saved = _safe_load_json(AI_CONFIG_FILE, lambda: None)
     if saved is None:
         return defaults
@@ -1239,6 +1436,9 @@ def _load_ai_config() -> dict:
         elif isinstance(v, dict):
             for dk, dv in v.items():
                 saved[k].setdefault(dk, dv)
+    claude_model = saved["claude"].get("model")
+    if claude_model in _RETIRED_CLAUDE_MODELS:
+        saved["claude"]["model"] = _RETIRED_CLAUDE_MODELS[claude_model]
     return saved
 
 
@@ -1281,13 +1481,15 @@ async def update_ai_config(body: dict):
             claude = body["claude"]
             if "api_key" in claude and claude["api_key"] and not claude["api_key"].startswith("..."):
                 config.setdefault("claude", {})["api_key"] = claude["api_key"]
-            if "model" in claude:
+            # An empty model comes from a Settings dropdown that doesn't list
+            # the saved model; keep the saved one rather than blanking it.
+            if claude.get("model"):
                 config.setdefault("claude", {})["model"] = claude["model"]
         if "openai" in body:
             openai_conf = body["openai"]
             if "api_key" in openai_conf and openai_conf["api_key"] and not openai_conf["api_key"].startswith("..."):
                 config.setdefault("openai", {})["api_key"] = openai_conf["api_key"]
-            if "model" in openai_conf:
+            if openai_conf.get("model"):
                 config.setdefault("openai", {})["model"] = openai_conf["model"]
         if "google_vision" in body:
             gv = body["google_vision"]
@@ -1384,9 +1586,12 @@ async def crop_hint(file: UploadFile = File(...)):
 # --- API usage tracking ---
 
 MODEL_PRICING = {
+    "claude-sonnet-5": {"input_per_mtok": 2.0, "output_per_mtok": 10.0},
+    "claude-haiku-4-5-20251001": {"input_per_mtok": 1.0, "output_per_mtok": 5.0},
+    "claude-opus-5": {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
+    # Still active; kept so usage already recorded under them is still costed.
     "claude-sonnet-4-6": {"input_per_mtok": 3.0, "output_per_mtok": 15.0},
-    "claude-haiku-4-5-20251001": {"input_per_mtok": 0.80, "output_per_mtok": 4.0},
-    "claude-opus-4-8": {"input_per_mtok": 15.0, "output_per_mtok": 75.0},
+    "claude-opus-4-8": {"input_per_mtok": 5.0, "output_per_mtok": 25.0},
     "gpt-4.1": {"input_per_mtok": 2.0, "output_per_mtok": 8.0},
     "gpt-4.1-mini": {"input_per_mtok": 0.40, "output_per_mtok": 1.60},
     "gpt-4.1-nano": {"input_per_mtok": 0.10, "output_per_mtok": 0.40},
@@ -1626,7 +1831,7 @@ async def _analyze_artwork(content_id: str) -> dict:
         and "opus" not in model
     ):
         first_pass = parsed
-        opus_model = "claude-opus-4-8"
+        opus_model = "claude-opus-5"
         escalation = (
             f"A preliminary analysis identified this as: "
             f"school={first_pass.get('school', 'N/A')}, "
@@ -1702,6 +1907,7 @@ async def _call_claude_vision(
             json={
                 "model": model,
                 "max_tokens": 1024,
+                "thinking": {"type": "disabled"},
                 "system": AI_SYSTEM,
                 "messages": [{
                     "role": "user",
@@ -1965,8 +2171,8 @@ async def analyze_batch(body: dict):
 async def estimate_analysis(count: int = Query(...)):
     config = _load_ai_config()
     provider = config.get("provider", "claude")
-    model = config.get(provider, {}).get("model", "claude-sonnet-4-6")
-    pricing = MODEL_PRICING.get(model, MODEL_PRICING["claude-sonnet-4-6"])
+    model = config.get(provider, {}).get("model", "claude-sonnet-5")
+    pricing = MODEL_PRICING.get(model, MODEL_PRICING["claude-sonnet-5"])
 
     avg_input = 1600
     avg_output = 200
@@ -2164,7 +2370,7 @@ async def run_drive_sync(sync_id: str):
                 continue
             try:
                 image_data = await _drive_download_file(file_id, api_key)
-                img = Image.open(io.BytesIO(image_data))
+                img = _open_validated_image(image_data)
                 w, h = img.size
                 ext = Path(df["name"]).suffix.lstrip(".").lower()
                 if ext == "jpeg":
@@ -2383,7 +2589,7 @@ async def atmosphere(body: dict):
     provider = config.get("provider", "claude")
     provider_config = config.get(provider, {})
     api_key = provider_config.get("api_key", "")
-    model = provider_config.get("model", "claude-sonnet-4-6" if provider == "claude" else "gpt-4.1")
+    model = provider_config.get("model", "claude-sonnet-5" if provider == "claude" else "gpt-4.1")
     if not api_key:
         raise HTTPException(400, f"{provider.title()} API key not configured. Open Settings to add it.")
 

@@ -72,6 +72,12 @@ class TestConfigPut:
         config = server._load_ai_config()
         assert config["openai"]["api_key"] == "sk-new-openai-key"
 
+    async def test_empty_model_keeps_saved_model(self, client, seed_ai_config):
+        """Settings sends "" when its dropdown lacks the saved model."""
+        seed_ai_config(claude={"model": "claude-sonnet-4-6"})
+        await client.put("/api/ai/config", json={"claude": {"model": ""}})
+        assert server._load_ai_config()["claude"]["model"] == "claude-sonnet-4-6"
+
 
 class TestVisionTest:
     async def test_no_key_returns_no_key(self, client, seed_ai_config):
@@ -205,18 +211,26 @@ class TestArtworkMeta:
         assert resp.json()["artwork"]["ID1"]["title"] == "Starry Night"
 
     async def test_put_creates_entry(self, client):
-        resp = await client.put("/api/artwork-meta/NEW1", json={"title": "Test Art", "width": 1920})
+        resp = await client.put("/api/artwork-meta/NEW1", json={"title": "Test Art"})
         assert resp.status_code == 200
         assert resp.json()["meta"]["title"] == "Test Art"
-        assert resp.json()["meta"]["width"] == 1920
 
     async def test_put_empty_title_skipped(self, client, tmp_data_dir):
         meta = {"artwork": {"ID1": {"title": "Keep This"}}}
         (tmp_data_dir / "artwork_meta.json").write_text(json.dumps(meta))
-        await client.put("/api/artwork-meta/ID1", json={"title": "  ", "width": 100})
+        await client.put("/api/artwork-meta/ID1", json={"title": "  "})
         loaded = server._load_artwork_meta()
         assert loaded["artwork"]["ID1"]["title"] == "Keep This"
-        assert loaded["artwork"]["ID1"]["width"] == 100
+
+    async def test_put_unknown_key_ignored(self, client):
+        resp = await client.put(
+            "/api/artwork-meta/NEW2", json={"title": "Foo", "garbage": "x" * 1000}
+        )
+        assert resp.status_code == 200
+        meta = resp.json()["meta"]
+        assert meta["title"] == "Foo"
+        assert "garbage" not in meta
+        assert "garbage" not in server._load_artwork_meta()["artwork"]["NEW2"]
 
 
 # ---------------------------------------------------------------------------
@@ -504,7 +518,7 @@ class TestUsage:
             "input_tokens": 1_000_000,
             "output_tokens": 1_000_000,
             "calls": 10,
-            "by_model": {"claude-sonnet-4-6": {
+            "by_model": {"claude-sonnet-5": {
                 "input_tokens": 1_000_000,
                 "output_tokens": 1_000_000,
                 "calls": 10,
@@ -514,7 +528,7 @@ class TestUsage:
         resp = await client.get("/api/ai/usage")
         assert resp.status_code == 200
         data = resp.json()
-        assert data["estimated_cost_usd"] == 18.0
+        assert data["estimated_cost_usd"] == 12.0  # Sonnet 5: 1M * $2 + 1M * $10
         assert data["calls"] == 10
 
 
